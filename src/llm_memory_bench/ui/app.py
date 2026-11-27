@@ -13,10 +13,15 @@ from pathlib import Path
 from llm_memory_bench.real_system_container_extraction_runner import RunConfig as BenchRunConfig
 from llm_memory_bench.application import EvaluationService, RunService
 from llm_memory_bench.application.specs import EvaluationSpec, RunSpec
-from llm_memory_bench.demo import OpenShiftVerifier, clear_memoryhub_project, load_demo_spec
+from llm_memory_bench.demo import (
+    OpenShiftVerifier,
+    clear_memory_backend,
+    list_live_backends,
+    load_demo_spec,
+)
 from llm_memory_bench.demo.driver import (
     MEMORY_PREPARATION_INSTRUCTIONS,
-    resolve_memoryhub_key,
+    resolve_memory_backend_key,
 )
 from llm_memory_bench.systems import list_prompt_versions, list_systems
 from llm_memory_bench.value.dataset import load_value_dataset
@@ -889,13 +894,19 @@ def render_app() -> None:
                 with st.expander("Demo model & memory", expanded=True):
                     provider = st.selectbox("Provider", ["openai", "anthropic", "litellm", "vertex"])
                     model = st.text_input("Model", value="gpt-4o")
-                    simulated_tool_system = st.selectbox("Memory system", ["memoryhub"])
+                    simulated_tool_system = st.selectbox(
+                        "Memory backend", list_live_backends(),
+                        format_func=lambda name: {
+                            "memoryhub": "MemoryHub",
+                            "hindsight": "Hindsight",
+                        }.get(name, name),
+                    )
                     mode = st.selectbox("Memory mode", ["both"])
                     demo_prepare_memory = st.checkbox(
                         "Extraction preparation run",
                         value=False,
                         help=(
-                            "Run the With Memory side first with MemoryHub write access, "
+                            "Run the With Memory side first with retain access to the selected backend, "
                             "then reset the fixture and use those memories in the comparison."
                         ),
                     )
@@ -1040,8 +1051,8 @@ def render_app() -> None:
         try:
             with st.spinner("Resetting both OpenShift namespaces to the broken state..."):
                 demo_spec = load_demo_spec(demo_config_path)
-                memory_cleanup = clear_memoryhub_project(
-                    demo_spec, resolve_memoryhub_key()
+                memory_cleanup = clear_memory_backend(
+                    demo_spec, resolve_memory_backend_key(demo_spec)
                 )
                 reset_result = OpenShiftVerifier(demo_spec).reset_fixture()
             st.session_state["demo_live_events"] = {"memory": [], "baseline": []}
@@ -1051,7 +1062,7 @@ def render_app() -> None:
             if reset_result.passed:
                 st.success(
                     "Reset verified: both namespaces are in the broken fixture state. "
-                    f"Cleared {memory_cleanup['deleted']} scenario memories from MemoryHub."
+                    f"Cleared {memory_cleanup.get('deleted', 0)} memories from the configured backend."
                 )
             else:
                 st.error(f"Experiment reset failed: {reset_result.error or 'fixture did not reach the expected state'}")
@@ -1129,7 +1140,7 @@ def render_app() -> None:
                 "- Tool calls are made serially; parallel tool calls are disabled.\n"
                 "- The agent must continue until the independent verifier passes.\n"
                 "- If verification fails, the verifier evidence is sent back as a follow-up instruction.\n"
-                "- If a required MemoryHub search has not happened, the agent is required to search before finalizing.\n"
+                "- If a required backend recall has not happened, the agent is required to recall before finalizing.\n"
                 f"- Maximum turns: `{spec.max_turns}`. Tool calls are bounded by the turn and overall timeout limits."
             )
             st.markdown("#### Memory preparation instructions")
@@ -1141,8 +1152,8 @@ def render_app() -> None:
             )
             st.markdown("#### Tool access by phase")
             _wrapped_instructions(
-                "Preparation: Kubernetes MCP + memoryhub_write only.\n"
-                "Comparison With Memory: Kubernetes MCP + memoryhub_search.\n"
+                "Preparation: Kubernetes MCP + backend retain only.\n"
+                "Comparison With Memory: Kubernetes MCP + backend recall.\n"
                 "Comparison Baseline: Kubernetes MCP only.\n"
                 "Tool calls are selected automatically by the agent."
             )
@@ -1481,11 +1492,23 @@ def render_demo_result(st, result: dict) -> None:
     st.markdown("### Results")
     st.caption("Direct comparison of execution and tool-use metrics. Lower values are not automatically better; interpret them alongside the independent verification evidence.")
 
+    backend_name = str(demo.get("memory_system", "memory")).lower()
+    backend_label = {"memoryhub": "MemoryHub", "hindsight": "Hindsight"}.get(
+        backend_name, backend_name.title()
+    )
+    legacy_memory_names = {
+        "memoryhub": {"memoryhub_search", "memoryhub_write"},
+        "hindsight": {"retain", "recall", "reflect"},
+    }.get(backend_name, set())
+
+    def _is_memory_call(call: dict) -> bool:
+        return call.get("memory_role") is not None or call.get("name") in legacy_memory_names
+
     def _call_counts(payload: dict) -> tuple[int, int]:
         calls = payload.get("tool_calls", [])
         return (
-            sum(1 for call in calls if call.get("name") != "memoryhub_search"),
-            sum(1 for call in calls if call.get("name") == "memoryhub_search"),
+            sum(1 for call in calls if not _is_memory_call(call)),
+            sum(1 for call in calls if _is_memory_call(call)),
         )
 
     memory_payload = side_payloads.get("memory") or {}
@@ -1508,7 +1531,7 @@ def render_demo_result(st, result: dict) -> None:
         ("Input tokens", memory_payload.get("tokens_in", 0), baseline_payload.get("tokens_in", 0), "lower"),
         ("Output tokens", memory_payload.get("tokens_out", 0), baseline_payload.get("tokens_out", 0), "lower"),
         ("Kubernetes MCP calls", memory_k8s, baseline_k8s, "lower"),
-        ("MemoryHub MCP calls", memory_hub, baseline_hub, "lower"),
+        (f"{backend_label} MCP calls", memory_hub, baseline_hub, "lower"),
     ]
     comparison_data = []
     for metric, memory_value, baseline_value, direction in comparison_rows:
@@ -1577,12 +1600,8 @@ def render_demo_result(st, result: dict) -> None:
             verification = payload.get("verification") or {}
             evidence = verification.get("evidence", {})
             calls = payload.get("tool_calls", [])
-            kubernetes_calls = sum(
-                1 for call in calls if call.get("name") != "memoryhub_search"
-            )
-            memoryhub_calls = sum(
-                1 for call in calls if call.get("name") == "memoryhub_search"
-            )
+            kubernetes_calls = sum(1 for call in calls if not _is_memory_call(call))
+            backend_calls = sum(1 for call in calls if _is_memory_call(call))
             def _compact_metric(column, label, value):
                 column.markdown(
                     f'<div class="demo-metric"><div class="demo-metric-label">{html.escape(label)}</div>'
@@ -1600,12 +1619,12 @@ def render_demo_result(st, result: dict) -> None:
             _compact_metric(metrics[2], "Total MCP calls", len(calls))
             mcp_metrics = st.columns(2)
             _compact_metric(mcp_metrics[0], "Kubernetes MCP", kubernetes_calls)
-            _compact_metric(mcp_metrics[1], "MemoryHub MCP", memoryhub_calls)
+            _compact_metric(mcp_metrics[1], f"{backend_label} MCP", backend_calls)
             st.caption(
                 f"Namespace: {payload.get('namespace', 'unknown')} · "
                 f"Model: {demo.get('model', 'unknown')} · "
                 f"Kubernetes MCP calls: {kubernetes_calls} · "
-                f"MemoryHub MCP calls: {memoryhub_calls}"
+                f"{backend_label} MCP calls: {backend_calls}"
             )
             if verification.get("status") == "passed":
                 st.success("Independent verification: PASS")

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from ..providers.base import LLMProvider, ProviderResponse, ToolCall
-from .runtime import DemoToolRuntime, MEMORYHUB_SEARCH_NAME, MEMORYHUB_WRITE_NAME
+from .runtime import DemoToolRuntime
 from .specs import DemoSpec
 
 
@@ -20,6 +20,7 @@ class DemoToolCall:
     result: str
     is_error: bool
     duration_seconds: float
+    memory_role: str | None = None
 
 
 @dataclass
@@ -28,7 +29,6 @@ class DemoAgentResult:
     namespace: str
     status: str
     content: str = ""
-    elapsed_seconds: float = 0.0
     turns: int = 0
     tool_calls: list[DemoToolCall] = field(default_factory=list)
     memory_queries: list[str] = field(default_factory=list)
@@ -47,6 +47,7 @@ class DemoAgent:
         provider: LLMProvider,
         spec: DemoSpec,
         memoryhub_api_key: str | None = None,
+        memory_api_key: str | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         verification_callback: Callable[[], Any] | None = None,
     ):
@@ -54,7 +55,7 @@ class DemoAgent:
         self.provider = provider
         self.spec = spec
         self.on_event = on_event
-        self.memoryhub_api_key = memoryhub_api_key
+        self.memory_api_key = memory_api_key if memory_api_key is not None else memoryhub_api_key
         self.verification_callback = verification_callback
 
     async def run(self) -> DemoAgentResult:
@@ -66,8 +67,7 @@ class DemoAgent:
         started = time.monotonic()
         deadline = started + self.spec.limits.timeout_seconds
         messages: list[dict[str, Any]] = [{"role": "user", "content": self.spec.prompt}]
-        force_memory_search = False
-        forced_memory_tool: str | None = None
+        force_memory_recall = False
         read_only_calls = 0
 
         try:
@@ -75,7 +75,7 @@ class DemoAgent:
             async with DemoToolRuntime(
                 side=self.side,
                 spec=self.spec,
-                memoryhub_api_key=self.memoryhub_api_key,
+                memory_api_key=self.memory_api_key,
                 timeout_seconds=self.spec.limits.tool_timeout_seconds,
             ) as runtime:
                 developer_context = (
@@ -99,10 +99,7 @@ class DemoAgent:
                             ],
                             tools=tools,
                             system=self.spec.system_prompt,
-                            tool_choice=(
-                                forced_memory_tool
-                                or (MEMORYHUB_SEARCH_NAME if force_memory_search else "auto")
-                            ),
+                            tool_choice=(runtime.recall_tool_name if force_memory_recall else "auto"),
                             disable_parallel_tool_calls=True,
                         ),
                         timeout=remaining,
@@ -116,13 +113,13 @@ class DemoAgent:
                         tools=[call.name for call in response.tool_calls],
                     )
                     if not response.tool_calls:
-                        if runtime._requires_memory_search and not runtime.memory_search_completed:
+                        if runtime.requires_recall_before_change and not runtime.recall_completed:
                             messages.append({"role": "assistant", "content": response.text})
                             messages.append({
                                 "role": "developer",
-                                "content": "Search MemoryHub before finalizing, using the live symptoms observed.",
+                                "content": "Recall the configured memory backend before finalizing, using the live symptoms observed.",
                             })
-                            force_memory_search = True
+                            force_memory_recall = True
                             continue
                         if self.verification_callback is not None:
                             verification = await self.verification_callback()
@@ -137,41 +134,17 @@ class DemoAgent:
                                         + json.dumps(verification, default=str)
                                     ),
                                 })
-                                force_memory_search = False
-                                forced_memory_tool = None
-                                continue
-                            if runtime._requires_memory_write:
-                                runtime.enable_memory_writes()
-                                messages.append({"role": "assistant", "content": response.text})
-                                messages.append({
-                                    "role": "developer",
-                                    "content": (
-                                        "Independent verification passed. Now write the durable "
-                                        "MemoryHub lesson as the final action."
-                                    ),
-                                })
-                                forced_memory_tool = MEMORYHUB_WRITE_NAME
+                                force_memory_recall = False
                                 continue
                         result.content = response.text
                         result.status = "completed"
                         break
 
-                    remaining_calls = self.spec.limits.max_tool_calls - len(result.tool_calls)
-                    if len(response.tool_calls) > remaining_calls:
-                        result.status = "timed_out"
-                        result.error = (
-                            f"maximum tool-call limit ({self.spec.limits.max_tool_calls}) exceeded"
-                        )
-                        self._emit("run_error", error=result.error)
-                        break
-
                     tool_results: dict[str, tuple[str, bool]] = {}
                     for call in response.tool_calls:
                         call_started = time.monotonic()
-                        if force_memory_search and call.name != MEMORYHUB_SEARCH_NAME:
-                            text, failed = "Blocked: search MemoryHub first.", True
-                        elif forced_memory_tool and call.name != forced_memory_tool:
-                            text, failed = f"Blocked: call {forced_memory_tool} first.", True
+                        if force_memory_recall and call.name != runtime.recall_tool_name:
+                            text, failed = "Blocked: recall the configured memory backend first.", True
                         else:
                             try:
                                 text, failed = await asyncio.wait_for(
@@ -190,36 +163,28 @@ class DemoAgent:
                                 result=text,
                                 is_error=failed,
                                 duration_seconds=round(time.monotonic() - call_started, 3),
+                                memory_role=runtime.memory_role_for_tool(call.name),
                             )
                         )
                         tool_results[self._call_key(call)] = (text, failed)
                         self._emit("tool_completed", name=call.name, result=text, is_error=failed)
-                        if call.name == MEMORYHUB_SEARCH_NAME and not failed:
+                        if runtime.memory_role_for_tool(call.name) == "recall" and not failed:
                             result.memory_queries.append(str(call.arguments.get("query", "")))
-                        elif call.name == MEMORYHUB_WRITE_NAME and not failed:
-                            forced_memory_tool = None
                         elif call.name in self.spec.read_only_tools and not failed:
                             read_only_calls += 1
                     messages.extend(self._tool_result_messages(response, tool_results))
-                    if len(result.tool_calls) >= self.spec.limits.max_tool_calls:
-                        result.status = "timed_out"
-                        result.error = (
-                            f"maximum tool-call limit ({self.spec.limits.max_tool_calls}) reached"
-                        )
-                        self._emit("run_error", error=result.error)
-                        break
-                    if runtime._requires_memory_search and read_only_calls and not runtime.memory_search_completed:
+                    if runtime.requires_recall_before_change and read_only_calls and not runtime.recall_completed:
                         messages.append({
                             "role": "developer",
                             "content": (
-                                "You have inspected the live workload. Search MemoryHub "
+                                "You have inspected the live workload. Recall the configured memory backend "
                                 "now with a concise query based on the observed symptoms "
                                 "before considering any Kubernetes change."
                             ),
                         })
-                        force_memory_search = True
+                        force_memory_recall = True
                     else:
-                        force_memory_search = False
+                        force_memory_recall = False
                 else:
                     result.status = "timed_out"
         except Exception as exc:

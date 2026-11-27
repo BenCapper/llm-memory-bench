@@ -50,6 +50,13 @@ class DemoExperiment:
         if not spec.demo_config_path:
             raise ValueError("demo_config_path is required for demo runs")
         demo = load_demo_spec(spec.demo_config_path)
+        # The demo UI selects the live backend independently of the scenario's
+        # historical default. Preserve all endpoint/isolation options while
+        # swapping only the provider name.
+        if spec.simulated_tool_system in {"memoryhub", "hindsight"}:
+            backend = dict(demo.memory_backend)
+            backend["provider"] = spec.simulated_tool_system
+            demo = demo.model_copy(update={"memory_backend": backend})
         # The sidebar's demo limit must override the scenario default. Keep
         # the YAML as the source of all other limits and boundaries.
         demo = demo.model_copy(

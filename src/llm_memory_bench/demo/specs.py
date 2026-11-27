@@ -26,9 +26,12 @@ class DemoSideSpec(BaseModel):
     namespace: str = Field(min_length=1)
     kubernetes_endpoint_env: str = Field(min_length=1)
     kubernetes_tools: list[str] = Field(min_length=1)
+    memory_capabilities: list[str] = Field(default_factory=list)
+    # Deprecated compatibility field. New scenarios should use
+    # memory_capabilities so the demo is not coupled to a provider's tool names.
     memoryhub_tools: list[str] = Field(default_factory=list)
 
-    @field_validator("kubernetes_tools", "memoryhub_tools")
+    @field_validator("kubernetes_tools", "memory_capabilities", "memoryhub_tools")
     @classmethod
     def unique_tools(cls, tools: list[str]) -> list[str]:
         if len(tools) != len(set(tools)):
@@ -47,6 +50,8 @@ class DemoSpec(BaseModel):
     demo_version: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     system_prompt: str = ""
+    memory_backend: dict[str, Any] = Field(default_factory=dict)
+    # Deprecated compatibility fields for existing MemoryHub scenarios.
     memoryhub_project_id: str | None = None
     memoryhub: dict[str, Any] = Field(default_factory=dict)
     sides: dict[str, DemoSideSpec]
@@ -91,10 +96,29 @@ class DemoSpec(BaseModel):
                     + ", ".join(sorted(unknown))
                 )
 
-        if self.sides["memory"].memoryhub_tools and not self.memoryhub_project_id:
+        memory_side = self.sides["memory"]
+        memory_configured = bool(
+            memory_side.memory_capabilities or memory_side.memoryhub_tools
+        )
+        isolation = self.memory_backend.get("isolation")
+        isolation_id = isolation.get("id") if isinstance(isolation, dict) else None
+        if memory_configured and not (
+            self.memoryhub_project_id
+            or self.memory_backend.get("project_id")
+            or self.memory_backend.get("bank_id")
+            or isolation_id
+        ):
             raise ValueError(
-                "memoryhub_project_id is required when the memory side has MemoryHub tools"
+                "memoryhub_project_id or a memory backend isolation id is required when the memory side has memory tools"
             )
-        if self.sides["baseline"].memoryhub_tools:
-            raise ValueError("the baseline side must not have MemoryHub tools")
+        baseline = self.sides["baseline"]
+        if baseline.memory_capabilities or baseline.memoryhub_tools:
+            raise ValueError("the baseline side must not have memory tools")
+        invalid_capabilities = set(memory_side.memory_capabilities) - {
+            "recall", "retain", "reflect"
+        }
+        if invalid_capabilities:
+            raise ValueError(
+                "unsupported memory capabilities: " + ", ".join(sorted(invalid_capabilities))
+            )
         return self

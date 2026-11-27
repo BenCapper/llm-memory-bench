@@ -8,6 +8,15 @@ from .runtime import (
     MEMORYHUB_WRITE_NAME,
     clear_memoryhub_project,
 )
+from .memory import (
+    LiveMemoryBackend,
+    MemoryCapability,
+    MemoryHubBackend,
+    HindsightBackend,
+    clear_memory_backend,
+    list_live_backends,
+    create_live_backend,
+)
 from .agent import DemoAgent, DemoAgentResult, DemoToolCall
 from .verification import OpenShiftVerifier
 from .driver import MEMORY_PREPARATION_INSTRUCTIONS, run_demo
@@ -25,6 +34,13 @@ __all__ = [
     "MEMORYHUB_SEARCH_NAME",
     "MEMORYHUB_WRITE_NAME",
     "clear_memoryhub_project",
+    "LiveMemoryBackend",
+    "MemoryCapability",
+    "MemoryHubBackend",
+    "HindsightBackend",
+    "clear_memory_backend",
+    "list_live_backends",
+    "create_live_backend",
     "DemoAgent",
     "DemoAgentResult",
     "DemoToolCall",
