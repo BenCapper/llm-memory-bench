@@ -74,6 +74,7 @@ class DemoExperiment:
             on_event=on_event,
             prepare_memory=spec.demo_prepare_memory,
             prepare_max_turns=spec.demo_prepare_max_turns,
+            run_id=run_id,
         )
         return ExperimentOutput({"demo": result})
 

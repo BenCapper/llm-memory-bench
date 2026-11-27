@@ -26,6 +26,13 @@ memory_backend:
   action_tool: memory
   search_action: search
   max_results: 5
+  providers:
+    memoryhub:
+      endpoint_env: MEMORYHUB_MCP_URL
+      api_key_env: MEMORYHUB_API_KEY
+    hindsight:
+      endpoint_env: HINDSIGHT_MCP_URL
+      operation_status_url_env: HINDSIGHT_OPERATION_STATUS_URL
 sides:
   memory:
     namespace: demo-memory

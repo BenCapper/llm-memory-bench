@@ -15,6 +15,13 @@ def test_backend_config_normalizes_current_demo_configuration():
     assert config["project_id"] == "openshift-networkpolicy-demo"
     assert config["endpoint_env"] == "MEMORYHUB_MCP_URL"
 
+    hindsight_spec = SPEC.model_copy(
+        update={"memory_backend": {**SPEC.memory_backend, "provider": "hindsight"}}
+    )
+    hindsight = backend_config(hindsight_spec)
+    assert hindsight["endpoint_env"] == "HINDSIGHT_MCP_URL"
+    assert hindsight["operation_status_url_env"] == "HINDSIGHT_OPERATION_STATUS_URL"
+
 
 def test_memoryhub_tools_are_selected_by_capability():
     backend = MemoryHubBackend(

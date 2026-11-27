@@ -77,6 +77,12 @@ class HindsightBackend(LiveMemoryBackend):
         endpoint = os.getenv(endpoint_env)
         if not endpoint:
             raise ValueError(f"Set {endpoint_env} for Hindsight MCP")
+        bank_id = self.config.get("bank_id")
+        if bank_id:
+            endpoint = endpoint.format(bank_id=bank_id)
+        operation_status_env = self.config.get("operation_status_url_env")
+        if operation_status_env and not self.config.get("operation_status_url"):
+            self.config["operation_status_url"] = os.getenv(str(operation_status_env))
         self._stack = AsyncExitStack()
         await self._stack.__aenter__()
         try:
@@ -95,7 +101,7 @@ class HindsightBackend(LiveMemoryBackend):
             raise
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is None and self._operation_ids and self.config.get("operation_status_url"):
+        if exc_type is None and self._operation_ids:
             persistence = await self.wait_for_writes()
             if persistence.get("status") != "completed":
                 raise RuntimeError("Hindsight retention did not complete: " + json.dumps(persistence))
@@ -194,7 +200,10 @@ class HindsightBackend(LiveMemoryBackend):
             for operation_id in list(pending):
                 payload = await asyncio.to_thread(
                     self._get_json,
-                    str(template).format(operation_id=operation_id),
+                    str(template).format(
+                        operation_id=operation_id,
+                        bank_id=self.config.get("bank_id", ""),
+                    ),
                 )
                 status = str(payload.get("status", "")).lower()
                 if status in terminal:
@@ -420,7 +429,13 @@ def backend_config(spec: Any) -> dict[str, Any]:
     legacy = dict(getattr(spec, "memoryhub", {}) or {})
     for key, value in legacy.items():
         configured.setdefault(key, value)
-    configured.setdefault("provider", "memoryhub")
+    provider = str(configured.get("provider", "memoryhub")).lower()
+    provider_config = configured.get("providers", {}).get(provider, {})
+    if isinstance(provider_config, dict):
+        merged = dict(configured)
+        merged.update(provider_config)
+        configured = merged
+    configured["provider"] = provider
     configured.setdefault("project_id", getattr(spec, "memoryhub_project_id", None))
     if isinstance(configured.get("isolation"), dict):
         configured.setdefault("isolation_id", configured["isolation"].get("id"))

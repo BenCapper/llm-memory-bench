@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import uuid
 from typing import Any
 
 from ..config import get_provider
@@ -67,11 +68,23 @@ async def run_demo(
     on_event=None,
     prepare_memory: bool = False,
     prepare_max_turns: int | None = None,
+    run_id: str | None = None,
 ) -> DemoRunResult:
     # OpenAI's direct API expects bare model IDs (for example ``gpt-4.1``),
     # while some UI/provider catalogs qualify them as ``openai/gpt-4.1``.
     # Normalize the catalog form at the provider boundary.
     model = normalize_provider_model(provider_name, model)
+
+    # Hindsight banks are the isolation boundary. Generate one bank per
+    # preparation/comparison lifecycle and allow the configured MCP endpoint
+    # to interpolate it with ``{bank_id}``.
+    backend = dict(spec.memory_backend)
+    selected_backend = str(memory_system or backend.get("provider", "memoryhub")).lower()
+    backend["provider"] = selected_backend
+    if selected_backend == "hindsight" and not backend.get("bank_id"):
+        stable_run_id = run_id or uuid.uuid4().hex
+        backend["bank_id"] = "llm-memory-bench-" + stable_run_id.replace("_", "-")
+    spec = spec.model_copy(update={"memory_backend": backend})
 
     verifier = OpenShiftVerifier(spec)
     preflight = await asyncio.to_thread(verifier.preflight)
