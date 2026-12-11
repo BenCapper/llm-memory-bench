@@ -55,6 +55,10 @@ class LiveMemoryBackend(ABC):
         """Confirm that newly retained information is available to recall."""
         return {"status": "not_supported"}
 
+    async def has_memories(self) -> bool:
+        """Return whether the configured context currently contains memories."""
+        return False
+
     async def clear(self) -> dict[str, Any]:
         """Clear the configured isolated context when the backend supports it."""
         return {"status": "not_supported"}
@@ -80,6 +84,7 @@ class HindsightBackend(LiveMemoryBackend):
         bank_id = self.config.get("bank_id")
         if bank_id:
             endpoint = endpoint.format(bank_id=bank_id)
+            await asyncio.to_thread(self._ensure_bank, str(bank_id))
         operation_status_env = self.config.get("operation_status_url_env")
         if operation_status_env and not self.config.get("operation_status_url"):
             self.config["operation_status_url"] = os.getenv(str(operation_status_env))
@@ -101,14 +106,22 @@ class HindsightBackend(LiveMemoryBackend):
             raise
 
     async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        if exc_type is None and self._operation_ids:
-            persistence = await self.wait_for_writes()
-            if persistence.get("status") != "completed":
-                raise RuntimeError("Hindsight retention did not complete: " + json.dumps(persistence))
-        if self._stack is not None:
-            await self._stack.__aexit__(exc_type, exc, tb)
-        self._stack = None
-        self._session = None
+        try:
+            if exc_type is None and self._operation_ids:
+                persistence = await self.wait_for_writes()
+                if persistence.get("status") != "completed":
+                    raise RuntimeError(
+                        "Hindsight retention did not complete: "
+                        + json.dumps(persistence)
+                    )
+        finally:
+            # Always close the MCP transport, including when persistence
+            # polling fails. MCPToolSession handles the known AnyIO teardown
+            # race without turning a successful agent run into a failure.
+            if self._stack is not None:
+                await self._stack.__aexit__(exc_type, exc, tb)
+            self._stack = None
+            self._session = None
 
     def tools(self, capabilities: set[MemoryCapability]) -> list[dict[str, Any]]:
         result: list[dict[str, Any]] = []
@@ -175,11 +188,12 @@ class HindsightBackend(LiveMemoryBackend):
         except Exception as exc:
             return f"Hindsight {role} failed: {type(exc).__name__}: {exc}", True
         text = result_text(result)
-        if role == "retain" and not result_is_error(result):
+        failed = result_is_error(result) or self._payload_has_error(text)
+        if role == "retain" and not failed:
             operation_id = self._operation_id(text)
             if operation_id:
                 self._operation_ids.append(operation_id)
-        return text, result_is_error(result)
+        return text, failed
 
     async def wait_for_writes(self) -> dict[str, Any]:
         """Poll configured Hindsight operation URLs, if the API is exposed."""
@@ -224,6 +238,56 @@ class HindsightBackend(LiveMemoryBackend):
             "elapsed_seconds": round(time.monotonic() - started, 3),
         }
 
+    async def clear(self) -> dict[str, Any]:
+        """Delete the isolated run bank used by this experiment."""
+        bank_id = self.config.get("bank_id")
+        if not bank_id:
+            return {"deleted": 0, "verified_empty": True, "status": "not_configured"}
+        endpoint_env = str(self.config.get("bank_url_env", "HINDSIGHT_BANK_URL"))
+        template = self.config.get("bank_url") or os.getenv(endpoint_env)
+        if not template:
+            raise ValueError(f"Set {endpoint_env} for Hindsight bank cleanup")
+        # Bank deletion is blocking HTTP; keep it off the event loop like
+        # every other Hindsight REST call in this backend.
+        return await asyncio.to_thread(
+            self._delete_bank, str(template).format(bank_id=bank_id), str(bank_id)
+        )
+
+    def _delete_bank(self, url: str, bank_id: str) -> dict[str, Any]:
+        """Issue the blocking DELETE request for one Hindsight bank."""
+        request = urllib.request.Request(url, method="DELETE")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                if response.status not in {200, 204}:
+                    raise RuntimeError(
+                        f"Hindsight bank cleanup returned HTTP {response.status}"
+                    )
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                raise RuntimeError(f"Hindsight bank cleanup failed: HTTP {exc.code}") from exc
+            return {"deleted": 0, "verified_empty": True, "status": "already_absent"}
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(f"Hindsight bank cleanup failed: {exc}") from exc
+        return {"deleted": 1, "verified_empty": True, "status": "deleted", "bank_id": bank_id}
+
+    async def has_memories(self) -> bool:
+        bank_id = self.config.get("bank_id")
+        if not bank_id:
+            return False
+        endpoint_env = str(self.config.get("bank_url_env", "HINDSIGHT_BANK_URL"))
+        template = self.config.get("bank_url") or os.getenv(endpoint_env)
+        if not template:
+            raise ValueError(f"Set {endpoint_env} for Hindsight memory check")
+        url = str(template).format(bank_id=bank_id).rstrip("/") + "/memories/list?limit=1"
+        try:
+            payload = await asyncio.to_thread(self._get_json, url)
+        except RuntimeError as exc:
+            if "HTTP Error 404" in str(exc):
+                return False
+            raise
+        items = payload.get("items") or payload.get("results") or []
+        return bool(items) or int(payload.get("total", 0) or 0) > 0
+
     @staticmethod
     def _operation_id(text: str) -> str | None:
         try:
@@ -234,6 +298,37 @@ class HindsightBackend(LiveMemoryBackend):
             value = payload.get("operation_id") or payload.get("operationId")
             return str(value) if value else None
         return None
+
+    @staticmethod
+    def _payload_has_error(text: str) -> bool:
+        """Treat provider-level error payloads as failed MCP calls."""
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(payload, dict) and bool(payload.get("error"))
+
+    def _ensure_bank(self, bank_id: str) -> None:
+        """Create the run-scoped Hindsight bank before opening bank MCP."""
+        endpoint_env = str(self.config.get("bank_url_env", "HINDSIGHT_BANK_URL"))
+        template = self.config.get("bank_url") or os.getenv(endpoint_env)
+        if not template:
+            raise ValueError(f"Set {endpoint_env} for Hindsight bank initialization")
+        url = str(template).format(bank_id=bank_id)
+        request = urllib.request.Request(
+            url,
+            data=b"{}",
+            method="PUT",
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                if response.status not in {200, 201}:
+                    raise RuntimeError(
+                        f"Hindsight bank initialization returned HTTP {response.status}"
+                    )
+        except (OSError, urllib.error.URLError) as exc:
+            raise RuntimeError(f"Hindsight bank initialization failed: {exc}") from exc
 
     @staticmethod
     def _get_json(url: str) -> dict[str, Any]:
@@ -422,6 +517,27 @@ class MemoryHubBackend(LiveMemoryBackend):
                 raise RuntimeError(f"MemoryHub delete failed for {memory_id}")
         return {"deleted": len(set(memory_ids)), "verified_empty": True}
 
+    async def has_memories(self) -> bool:
+        if self._session is None:
+            raise RuntimeError("MemoryHub is not connected")
+        result = await self._session.call_tool(
+            self.action_tool,
+            {
+                "action": "list",
+                "scope": "project",
+                "project_id": self.project_id,
+                "options": {"max_results": 1, "current_only": True},
+            },
+        )
+        if result_is_error(result):
+            raise RuntimeError("MemoryHub list failed: " + result_text(result))
+        try:
+            payload = json.loads(result_text(result))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("MemoryHub list returned invalid JSON") from exc
+        items = payload.get("results", []) if isinstance(payload, dict) else []
+        return bool(items) or int(payload.get("total", 0) or 0) > 0
+
 
 def backend_config(spec: Any) -> dict[str, Any]:
     """Normalize new and legacy demo configuration into backend settings."""
@@ -467,16 +583,45 @@ def clear_memory_backend(spec: Any, api_key: str | None) -> dict[str, Any]:
     return asyncio.run(_clear_memory_backend(spec, api_key))
 
 
+def memory_backend_has_memories(spec: Any, api_key: str | None) -> bool:
+    """Check the selected live backend instead of relying on local artifacts."""
+    return asyncio.run(_memory_backend_has_memories(spec, api_key))
+
+
+async def clear_memory_backend_async(spec: Any, api_key: str | None) -> dict[str, Any]:
+    """Async counterpart used by an already-running demo lifecycle."""
+    return await _clear_memory_backend(spec, api_key)
+
+
 def clear_memoryhub_project(spec: Any, api_key: str | None) -> dict[str, Any]:
     """Compatibility helper retained for the current UI reset flow."""
     return asyncio.run(_clear_memory_backend(spec, api_key))
 
 
 async def _clear_memory_backend(spec: Any, api_key: str | None) -> dict[str, Any]:
+    config = backend_config(spec)
+    if config.get("provider") == "hindsight" and not config.get("bank_id"):
+        return {"deleted": 0, "verified_empty": True, "status": "not_configured"}
+    backend = create_live_backend(
+        spec,
+        api_key=api_key,
+        timeout_seconds=spec.limits.tool_timeout_seconds,
+    )
+    # Hindsight cleanup is an HTTP bank deletion.  Do not open its MCP
+    # session first: deleting the bank while that session is active can make
+    # the subsequent AnyIO/MCP teardown fail with an ExceptionGroup, which
+    # aborts preparation before the agent gets its first turn.
+    if config.get("provider") == "hindsight":
+        return await backend.clear()
+    async with backend:
+        return await backend.clear()
+
+
+async def _memory_backend_has_memories(spec: Any, api_key: str | None) -> bool:
     backend = create_live_backend(
         spec,
         api_key=api_key,
         timeout_seconds=spec.limits.tool_timeout_seconds,
     )
     async with backend:
-        return await backend.clear()
+        return await backend.has_memories()

@@ -34,6 +34,7 @@ class DemoAgentResult:
     memory_queries: list[str] = field(default_factory=list)
     tokens_in: int = 0
     tokens_out: int = 0
+    verification: dict[str, Any] | None = None
     error: str | None = None
 
 
@@ -50,6 +51,7 @@ class DemoAgent:
         memory_api_key: str | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         verification_callback: Callable[[], Any] | None = None,
+        post_verification_instruction: str | None = None,
     ):
         self.side = side
         self.provider = provider
@@ -57,6 +59,7 @@ class DemoAgent:
         self.on_event = on_event
         self.memory_api_key = memory_api_key if memory_api_key is not None else memoryhub_api_key
         self.verification_callback = verification_callback
+        self.post_verification_instruction = post_verification_instruction
 
     async def run(self) -> DemoAgentResult:
         result = DemoAgentResult(
@@ -68,7 +71,9 @@ class DemoAgent:
         deadline = started + self.spec.limits.timeout_seconds
         messages: list[dict[str, Any]] = [{"role": "user", "content": self.spec.prompt}]
         force_memory_recall = False
+        forced_memory_tool: str | None = None
         read_only_calls = 0
+        verification_passed = False
 
         try:
             self._emit("prompt", content=self.spec.prompt)
@@ -99,7 +104,10 @@ class DemoAgent:
                             ],
                             tools=tools,
                             system=self.spec.system_prompt,
-                            tool_choice=(runtime.recall_tool_name if force_memory_recall else "auto"),
+                            tool_choice=(
+                                forced_memory_tool
+                                or (runtime.recall_tool_name if force_memory_recall else "auto")
+                            ),
                             disable_parallel_tool_calls=True,
                         ),
                         timeout=remaining,
@@ -121,20 +129,62 @@ class DemoAgent:
                             })
                             force_memory_recall = True
                             continue
-                        if self.verification_callback is not None:
+                        if self.verification_callback is not None and not verification_passed:
                             verification = await self.verification_callback()
                             self._emit("verification", check=verification)
                             if not verification.get("passed", False):
                                 messages.append({"role": "assistant", "content": response.text})
+                                criteria = verification.get("criteria") or [
+                                    "frontend is Ready",
+                                    "dependency is Ready",
+                                    "dependency Service has a ready endpoint",
+                                    "frontend resolves the dependency DNS name",
+                                    "frontend dependency health check succeeds",
+                                ]
+                                functional_evidence = {
+                                    key: value
+                                    for key, value in verification.items()
+                                    if key in {
+                                        "frontend_ready",
+                                        "dependency_ready",
+                                        "service_has_dependency_endpoint",
+                                        "dns_resolved",
+                                        "dependency_check_succeeded",
+                                    }
+                                }
                                 messages.append({
                                     "role": "user",
                                     "content": (
-                                        "Independent verification has not passed. Continue investigating and repairing "
-                                        "the live workload. Verification evidence: "
-                                        + json.dumps(verification, default=str)
+                                        "Independent functional verification has not passed. Continue investigating and "
+                                        "repairing the live workload. The completion criteria are: "
+                                        + "; ".join(str(item) for item in criteria)
+                                        + ". Functional evidence: "
+                                        + json.dumps(functional_evidence, default=str)
                                     ),
                                 })
                                 force_memory_recall = False
+                                continue
+                            verification_passed = True
+                            result.verification = verification
+                            if runtime._requires_memory_write:
+                                runtime.enable_memory_writes()
+                                forced_memory_tool = runtime.retain_tool_name
+                            if self.post_verification_instruction:
+                                messages.append({"role": "assistant", "content": response.text})
+                                messages.append({
+                                    "role": "developer",
+                                    "content": self.post_verification_instruction,
+                                })
+                                continue
+                            if forced_memory_tool:
+                                messages.append({"role": "assistant", "content": response.text})
+                                messages.append({
+                                    "role": "developer",
+                                    "content": (
+                                        "Independent verification passed. The task is complete. "
+                                        "Now write the durable memory as the final action."
+                                    ),
+                                })
                                 continue
                         result.content = response.text
                         result.status = "completed"
@@ -145,6 +195,8 @@ class DemoAgent:
                         call_started = time.monotonic()
                         if force_memory_recall and call.name != runtime.recall_tool_name:
                             text, failed = "Blocked: recall the configured memory backend first.", True
+                        elif forced_memory_tool and call.name != forced_memory_tool:
+                            text, failed = f"Blocked: call {forced_memory_tool} first.", True
                         else:
                             try:
                                 text, failed = await asyncio.wait_for(
@@ -170,9 +222,18 @@ class DemoAgent:
                         self._emit("tool_completed", name=call.name, result=text, is_error=failed)
                         if runtime.memory_role_for_tool(call.name) == "recall" and not failed:
                             result.memory_queries.append(str(call.arguments.get("query", "")))
+                        elif runtime.memory_role_for_tool(call.name) == "retain" and not failed:
+                            forced_memory_tool = None
                         elif call.name in self.spec.read_only_tools and not failed:
                             read_only_calls += 1
                     messages.extend(self._tool_result_messages(response, tool_results))
+                    if len(result.tool_calls) >= self.spec.limits.max_tool_calls:
+                        result.status = "timed_out"
+                        result.error = (
+                            f"maximum tool-call limit ({self.spec.limits.max_tool_calls}) reached"
+                        )
+                        self._emit("run_error", error=result.error)
+                        break
                     if runtime.requires_recall_before_change and read_only_calls and not runtime.recall_completed:
                         messages.append({
                             "role": "developer",

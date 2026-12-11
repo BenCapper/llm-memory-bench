@@ -42,7 +42,7 @@ kind: Role
 metadata: {name: demo-memory-mcp, namespace: demo-memory}
 rules:
   - apiGroups: [""]
-    resources: [pods, pods/log, events, services, endpoints]
+    resources: [pods, pods/log, services, endpoints]
     verbs: [get, list]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
@@ -56,7 +56,8 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     resourceNames: [dependency-ingress, frontend-egress]
-    verbs: [patch]
+    # resources_create_or_update uses update for existing policies.
+    verbs: [patch, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -72,7 +73,7 @@ kind: Role
 metadata: {name: demo-baseline-mcp, namespace: demo-baseline}
 rules:
   - apiGroups: [""]
-    resources: [pods, pods/log, events, services, endpoints]
+    resources: [pods, pods/log, services, endpoints]
     verbs: [get, list]
   - apiGroups: [discovery.k8s.io]
     resources: [endpointslices]
@@ -86,7 +87,8 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     resourceNames: [dependency-ingress, frontend-egress]
-    verbs: [patch]
+    # resources_create_or_update uses update for existing policies.
+    verbs: [patch, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -139,7 +141,8 @@ spec:
       serviceAccountName: demo-memory-mcp
       containers:
         - name: server
-          image: quay.io/containers/kubernetes_mcp_server:v0.1.3
+          image: quay.io/rh_et_wd/kubernetes-mcp-server:local
+          imagePullPolicy: Always
           args: ["--config", "/etc/mcp/config.toml"]
           ports: [{name: http, containerPort: 8081}]
           volumeMounts: [{name: config, mountPath: /etc/mcp}]
@@ -163,7 +166,8 @@ spec:
       serviceAccountName: demo-baseline-mcp
       containers:
         - name: server
-          image: quay.io/containers/kubernetes_mcp_server:v0.1.3
+          image: quay.io/rh_et_wd/kubernetes-mcp-server:local
+          imagePullPolicy: Always
           args: ["--config", "/etc/mcp/config.toml"]
           ports: [{name: http, containerPort: 8082}]
           volumeMounts: [{name: config, mountPath: /etc/mcp}]

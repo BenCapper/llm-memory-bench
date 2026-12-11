@@ -49,6 +49,7 @@ class DemoSideResult(BaseModel):
     tokens_in: int = Field(default=0, ge=0)
     tokens_out: int = Field(default=0, ge=0)
     verification: VerificationResult | None = None
+    verification_recheck: VerificationResult | None = None
     error: str | None = None
 
 
@@ -63,6 +64,7 @@ class DemoRunResult(BaseModel):
     model: str
     memory_system: str
     memory_mode: str
+    memory_context_id: str | None = None
     sides: dict[str, DemoSideResult]
     fixture_reset: VerificationResult | None = None
     preflight: dict[str, Any] = Field(default_factory=dict)
@@ -74,3 +76,21 @@ class DemoRunResult(BaseModel):
             side.verification is not None and side.verification.passed
             for side in self.sides.values()
         )
+
+
+class DemoBatchResult(BaseModel):
+    """Repeated paired comparisons against one populated backend context."""
+
+    demo_id: str
+    demo_version: str
+    provider: str
+    model: str
+    memory_system: str
+    memory_mode: str
+    memory_context_id: str | None = None
+    repetitions: int = Field(ge=1)
+    trials: list[DemoRunResult] = Field(min_length=1)
+    aggregates: dict[str, Any] = Field(default_factory=dict)
+
+    def all_trials_passed(self) -> bool:
+        return bool(self.trials) and all(trial.independent_passed() for trial in self.trials)

@@ -48,6 +48,8 @@ class DemoToolRuntime:
         self._tools: dict[str, dict[str, Any]] = {}
         self._memory_roles: dict[str, MemoryCapability] = {}
         self.memory_recall_completed = False
+        self.memory_write_enabled = False
+        self.memory_write_completed = False
 
     async def __aenter__(self) -> "DemoToolRuntime":
         self._stack = AsyncExitStack()
@@ -100,10 +102,8 @@ class DemoToolRuntime:
     @property
     def memory_capabilities(self) -> set[MemoryCapability]:
         configured = set(self.side_spec.memory_capabilities)
-        if configured:
-            return configured  # type: ignore[return-value]
         legacy = set(self.side_spec.memoryhub_tools)
-        capabilities: set[MemoryCapability] = set()
+        capabilities: set[MemoryCapability] = set(configured)  # type: ignore[arg-type]
         if MEMORYHUB_SEARCH_NAME in legacy:
             capabilities.add("recall")
         if MEMORYHUB_WRITE_NAME in legacy:
@@ -120,6 +120,18 @@ class DemoToolRuntime:
             return discovered
         if MEMORYHUB_SEARCH_NAME in self._tools:
             return MEMORYHUB_SEARCH_NAME
+        return None
+
+    @property
+    def retain_tool_name(self) -> str | None:
+        configured = next(
+            (name for name, role in self._memory_roles.items() if role == "retain"),
+            None,
+        )
+        if configured:
+            return configured
+        if MEMORYHUB_WRITE_NAME in self._tools:
+            return MEMORYHUB_WRITE_NAME
         return None
 
     def memory_role_for_tool(self, name: str) -> MemoryCapability | None:
@@ -148,11 +160,19 @@ class DemoToolRuntime:
     def tools_for_turn(self) -> list[dict[str, Any]]:
         """Hide memory-side mutation tools until the required search succeeds."""
 
+        allowed: set[str] | None = None
         if self.requires_recall_before_change and not self.memory_recall_completed:
             allowed = set(self.spec.read_only_tools)
             recall_name = self.recall_tool_name
             if recall_name:
                 allowed.add(recall_name)
+        if self._requires_memory_write and not self.memory_write_enabled:
+            allowed = (allowed or set(self._tools)) - {
+                name for name, role in self._memory_roles.items() if role == "retain"
+            }
+            if MEMORYHUB_WRITE_NAME in self._tools:
+                allowed.discard(MEMORYHUB_WRITE_NAME)
+        if allowed is not None:
             return [tool for name, tool in self._tools.items() if name in allowed]
         return list(self._tools.values())
 
@@ -162,7 +182,20 @@ class DemoToolRuntime:
             self.side == "memory"
             and self.spec.memory_search_required_before_change
             and "recall" in self.memory_capabilities
+            and self.recall_tool_name is not None
         )
+
+    @property
+    def _requires_memory_write(self) -> bool:
+        return (
+            self.side == "memory"
+            and "retain" in self.memory_capabilities
+            and not self.memory_write_completed
+        )
+
+    def enable_memory_writes(self) -> None:
+        """Unlock durable writes after independent verification passes."""
+        self.memory_write_enabled = True
 
     async def call(self, name: str, arguments: dict[str, Any]) -> tuple[str, bool]:
         """Execute one configured tool after applying scenario guards."""
@@ -170,9 +203,13 @@ class DemoToolRuntime:
         if name in self._memory_roles:
             if self.memory_backend is None:
                 return "Memory backend is not configured for this side.", True
+            if self._memory_roles[name] == "retain" and not self.memory_write_enabled:
+                return "Blocked: verify recovery before writing memory.", True
             result = await self.memory_backend.call(name, arguments)
             if self._memory_roles[name] == "recall" and not result[1]:
                 self.memory_recall_completed = True
+            if self._memory_roles[name] == "retain" and not result[1]:
+                self.memory_write_completed = True
             return result
         if name not in self._tools:
             return f"Blocked: {name!r} is not enabled for this demo side.", True

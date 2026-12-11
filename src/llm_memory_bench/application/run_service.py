@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -10,6 +11,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
+from ..demo.config import load_demo_spec
 from .evaluation_service import EvaluationService
 from .experiments import (
     DemoExperiment,
@@ -50,6 +52,31 @@ class RunService:
 
     async def execute(self, spec: RunSpec, on_event=None) -> dict[str, Any]:
         run_id = self._run_id(spec)
+        if spec.kind == "demo" and spec.demo_phase in {"single", "comparison_batch"}:
+            if not spec.demo_memory_context_id:
+                raise ValueError(
+                    "A memory backend context is required for every comparison run. "
+                    "Complete a preparation run or configure a backend context first."
+                )
+            from ..demo.memory import memory_backend_has_memories
+
+            demo = load_demo_spec(spec.demo_config_path or spec.dataset_path)
+            backend = dict(demo.memory_backend)
+            backend["provider"] = spec.simulated_tool_system
+            if spec.simulated_tool_system == "hindsight":
+                backend["bank_id"] = spec.demo_memory_context_id
+            else:
+                backend["project_id"] = spec.demo_memory_context_id
+            demo = demo.model_copy(update={"memory_backend": backend})
+            if not await asyncio.to_thread(
+                memory_backend_has_memories,
+                demo,
+                os.getenv(spec.api_key_env or "MEMORYHUB_API_KEY"),
+            ):
+                raise ValueError(
+                    "The selected memory backend contains no memories. "
+                    "Complete a preparation run or select a populated backend context first."
+                )
         if spec.kind == "extraction":
             output = await self.extraction.run(spec, run_id)
         elif spec.kind == "demo":

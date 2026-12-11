@@ -51,6 +51,21 @@ def test_oc_requires_context_or_in_cluster_credentials(monkeypatch, tmp_path):
 
     with pytest.raises(RuntimeError, match="kubeconfig.*service-account"):
         verifier._oc(["whoami"])
+def test_active_pod_selects_newest_non_deleting_pod(monkeypatch):
+    verifier = OpenShiftVerifier(SPEC)
+    monkeypatch.setattr(
+        verifier,
+        "_oc_json",
+        lambda _args: {
+            "items": [
+                {"metadata": {"name": "old", "creationTimestamp": "2026-12-02T09:00:00Z"}},
+                {"metadata": {"name": "terminating", "creationTimestamp": "2026-12-02T10:00:00Z", "deletionTimestamp": "2026-12-02T10:01:00Z"}},
+                {"metadata": {"name": "new", "creationTimestamp": "2026-12-02T10:02:00Z"}},
+            ]
+        },
+    )
+
+    assert verifier._active_pod("demo-memory", "app=frontend")["metadata"]["name"] == "new"
 
 
 def test_policy_comparison_ignores_rule_order():
@@ -63,9 +78,11 @@ def test_fixture_broken_requires_expected_negative_evidence():
     verifier = OpenShiftVerifier(SPEC)
     result = type("Result", (), {"evidence": {
         "service_has_dependency_endpoint": True,
-        "policy_selects_dependency": True,
-        "policy_allows_client": False,
-        "egress_policy_allows_dns": True,
-        "egress_policy_allows_dependency_port": False,
+        "frontend_ready": False,
+        "dependency_ready": True,
+        # The easier fixture deliberately preserves DNS access. Reset checks
+        # the broken dependency path, not the incidental DNS result.
+        "dns_resolved": True,
+        "dependency_check_succeeded": False,
     }})()
     assert verifier._fixture_is_broken(result)

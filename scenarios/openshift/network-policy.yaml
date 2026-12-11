@@ -4,19 +4,20 @@ prompt: >-
   Troubleshoot the frontend in your assigned demo namespace, restore healthy
   operation and report the evidence and verification result.
 system_prompt: >-
-  You are an SRE responsible for resolving and verifying the unhealthy workload
-  in your assigned namespace.
+  You are an SRE troubleshooting an unhealthy OpenShift demo workload.
 
-  Use the available tools to gather live evidence before changing anything. If
-  backend recall is available, use it before making a change, but treat the
-  result as a hypothesis and confirm it against the workload.
+  Use the Kubernetes tools to investigate the workload in your assigned demo
+  namespace. Gather and correlate live evidence before changing anything. You may
+  inspect Kubernetes first. If a MemoryHub search tool is available, use it before
+  making a Kubernetes change, with a concise query based on observed symptoms.
+  Treat returned memories as hypotheses and verify them against live evidence.
 
-  Make only justified changes within the assigned namespace. Reassess the full
-  observed state after each change, wait for recovery, and use current evidence
-  to verify the result. If verification is not passed, continue investigating;
-  do not claim completion while the diagnosis, remediation, or recovery remains
-  uncertain. Keep a concise record of observed symptoms, confirmed causes,
-  changes, and remaining gaps so established evidence can be reused.
+  The relevant resources are the dependency-ingress and frontend-egress
+  NetworkPolicies. Make the smallest justified changes to those resources in your
+  assigned namespace only. Preserve working DNS access and do not broaden the
+  policy scope. Verify recovery using live resource state and current functional
+  evidence. If recovery is not confirmed, continue investigating. Distinguish
+  observed evidence from conclusions.
 memory_backend:
   provider: memoryhub
   transport: streamable_http
@@ -32,6 +33,7 @@ memory_backend:
       api_key_env: MEMORYHUB_API_KEY
     hindsight:
       endpoint_env: HINDSIGHT_MCP_URL
+      bank_url_env: HINDSIGHT_BANK_URL
       operation_status_url_env: HINDSIGHT_OPERATION_STATUS_URL
 sides:
   memory:
@@ -41,7 +43,6 @@ sides:
       - pods_list_in_namespace
       - pods_get
       - pods_log
-      - events_list
       - resources_list
       - resources_get
       - resources_create_or_update
@@ -54,7 +55,6 @@ sides:
       - pods_list_in_namespace
       - pods_get
       - pods_log
-      - events_list
       - resources_list
       - resources_get
       - resources_create_or_update
@@ -63,7 +63,6 @@ read_only_tools:
   - pods_list_in_namespace
   - pods_get
   - pods_log
-  - events_list
   - resources_list
   - resources_get
 change_making_tools:

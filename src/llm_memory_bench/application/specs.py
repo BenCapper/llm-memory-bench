@@ -22,6 +22,12 @@ class RunSpec(BaseModel):
     demo_config_path: str | None = None
     demo_prepare_memory: bool = False
     demo_prepare_max_turns: int = Field(default=60, ge=1)
+    demo_memory_context_id: str | None = None
+    # Explicit lifecycle controls for the OpenShift preparation/comparison
+    # workflow. The legacy preparation flag remains supported while the UI
+    # migrates to these phase names.
+    demo_phase: Literal["single", "preparation", "comparison_batch"] = "single"
+    demo_comparison_repetitions: int = Field(default=1, ge=1)
     goal_id: str | None = None
     provider: str = "openai"
     model: str = "gpt-4o"

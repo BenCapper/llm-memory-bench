@@ -23,7 +23,7 @@ from ..value.clbench import (
 from .evaluators import Evaluator, ExtractionEvaluator, ValueEvaluator
 from .specs import RunSpec
 from ..demo import load_demo_spec
-from ..demo.driver import run_demo
+from ..demo.driver import run_comparison_batch, run_demo
 
 
 @dataclass
@@ -64,6 +64,23 @@ class DemoExperiment:
                 "limits": demo.limits.model_copy(update={"max_turns": spec.max_turns})
             }
         )
+        preparation_requested = spec.demo_phase == "preparation" or spec.demo_prepare_memory
+        if spec.demo_phase == "comparison_batch":
+            if not spec.demo_memory_context_id:
+                raise ValueError("demo_memory_context_id is required for comparison batches")
+            batch = await run_comparison_batch(
+                demo,
+                provider_name=spec.provider,
+                model=spec.model,
+                memory_system=spec.simulated_tool_system,
+                memory_mode=spec.mode,
+                memory_context_id=spec.demo_memory_context_id,
+                repetitions=spec.demo_comparison_repetitions,
+                api_key_env=spec.api_key_env,
+                on_event=on_event,
+                run_id=run_id,
+            )
+            return ExperimentOutput({"demo_batch": batch})
         result = await run_demo(
             demo,
             provider_name=spec.provider,
@@ -72,8 +89,9 @@ class DemoExperiment:
             memory_mode=spec.mode,
             api_key_env=spec.api_key_env,
             on_event=on_event,
-            prepare_memory=spec.demo_prepare_memory,
+            prepare_memory=preparation_requested,
             prepare_max_turns=spec.demo_prepare_max_turns,
+            memory_context_id=spec.demo_memory_context_id,
             run_id=run_id,
         )
         return ExperimentOutput({"demo": result})

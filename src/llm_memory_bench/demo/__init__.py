@@ -14,12 +14,13 @@ from .memory import (
     MemoryHubBackend,
     HindsightBackend,
     clear_memory_backend,
+    memory_backend_has_memories,
     list_live_backends,
     create_live_backend,
 )
 from .agent import DemoAgent, DemoAgentResult, DemoToolCall
 from .verification import OpenShiftVerifier
-from .driver import MEMORY_PREPARATION_INSTRUCTIONS, run_demo
+from .driver import MEMORY_PREPARATION_INSTRUCTIONS, memory_preparation_instructions, run_demo
 from .specs import DemoLimits, DemoSideSpec, DemoSpec
 
 __all__ = [
@@ -39,6 +40,7 @@ __all__ = [
     "MemoryHubBackend",
     "HindsightBackend",
     "clear_memory_backend",
+    "memory_backend_has_memories",
     "list_live_backends",
     "create_live_backend",
     "DemoAgent",
@@ -47,4 +49,5 @@ __all__ = [
     "OpenShiftVerifier",
     "run_demo",
     "MEMORY_PREPARATION_INSTRUCTIONS",
+    "memory_preparation_instructions",
 ]

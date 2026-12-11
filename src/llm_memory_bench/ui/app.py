@@ -9,6 +9,7 @@ import queue
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from llm_memory_bench.real_system_container_extraction_runner import RunConfig as BenchRunConfig
 from llm_memory_bench.application import EvaluationService, RunService
@@ -20,7 +21,7 @@ from llm_memory_bench.demo import (
     load_demo_spec,
 )
 from llm_memory_bench.demo.driver import (
-    MEMORY_PREPARATION_INSTRUCTIONS,
+    memory_preparation_instructions,
     resolve_memory_backend_key,
 )
 from llm_memory_bench.systems import list_prompt_versions, list_systems
@@ -381,6 +382,9 @@ def render_app() -> None:
     import streamlit as st
 
     st.set_page_config(page_title="LLM Memory Bench", page_icon="🧠", layout="wide")
+    pending_phase = st.session_state.pop("_demo_phase_selection_next", None)
+    if pending_phase:
+        st.session_state["demo_phase_selection"] = pending_phase
     st.title("🧠 LLM Memory Bench")
     st.caption("Single-run workspace · comparison UI v0.2")
     with st.sidebar:
@@ -495,11 +499,14 @@ def render_app() -> None:
             memory_setup_mode = "none"
             demo_prepare_memory = False
             demo_prepare_max_turns = 60
+            demo_phase = "preparation"
+            demo_comparison_repetitions = 1
             user_simulator_provider = None
             user_simulator_model = None
             judge_provider = None
             judge_model = None
             continue_demo = False
+            demo_memory_context_id = st.session_state.get("demo_memory_context_id")
 
             with st.expander("Scenario", expanded=True):
                 value_datasets = {
@@ -901,15 +908,49 @@ def render_app() -> None:
                             "hindsight": "Hindsight",
                         }.get(name, name),
                     )
-                    mode = st.selectbox("Memory mode", ["both"])
-                    demo_prepare_memory = st.checkbox(
-                        "Extraction preparation run",
-                        value=False,
+                    phase_labels = {
+                        "preparation": "Preparation only",
+                        "single": "Single comparison",
+                        "comparison_batch": "Comparison batch",
+                    }
+                    selected_phase = st.session_state.get("demo_phase_selection", "preparation")
+                    if selected_phase not in phase_labels:
+                        selected_phase = "preparation"
+                    phase_index = list(phase_labels).index(selected_phase)
+                    demo_phase = st.selectbox(
+                        "Demo phase",
+                        list(phase_labels),
+                        index=phase_index,
+                        format_func=phase_labels.get,
+                        key="demo_phase_selection",
                         help=(
-                            "Run the With Memory side first with retain access to the selected backend, "
-                            "then reset the fixture and use those memories in the comparison."
+                            "Preparation creates memories in the selected backend. Comparison batches reuse "
+                            "that populated backend context across repeated memory/baseline trials."
                         ),
                     )
+                    if demo_phase in {"single", "comparison_batch"}:
+                        configured_demo = load_demo_spec(demo_config_path)
+                        configured_backend = dict(configured_demo.memory_backend)
+                        configured_context = (
+                            configured_backend.get("bank_id")
+                            if simulated_tool_system == "hindsight"
+                            else configured_backend.get("project_id")
+                        )
+                        demo_memory_context_id = (
+                            st.session_state.get("demo_memory_context_id")
+                            or configured_context
+                        )
+                        if demo_memory_context_id:
+                            st.info(
+                                "The selected backend context will be checked for memories when "
+                                "the comparison batch starts."
+                            )
+                        else:
+                            st.warning(
+                                "No backend context is configured yet. Complete a preparation run "
+                                "or configure a backend context first."
+                            )
+                    demo_prepare_memory = demo_phase == "preparation"
                 st.info("The demo runs paired memory and baseline agents against isolated OpenShift namespaces.")
                 mode = "prompt"
             else:
@@ -930,6 +971,13 @@ def render_app() -> None:
                     disabled=kind != "demo" or not demo_prepare_memory,
                     help="Turn limit for the With Memory preparation run; the comparison uses Max turns.",
                 )
+                demo_comparison_repetitions = st.number_input(
+                    "Comparison repetitions",
+                    min_value=1,
+                    value=5,
+                    disabled=kind != "demo" or demo_phase != "comparison_batch",
+                    help="Number of paired trials run against the same populated backend context.",
+                )
                 max_scenarios = st.number_input(
                     "Max scenarios (0 = all)",
                     min_value=0,
@@ -944,19 +992,26 @@ def render_app() -> None:
                     value=True,
                     disabled=kind != "value" or value_source in {"tau2", "clbench"},
                 )
-            action_columns = st.columns(2)
-            with action_columns[0]:
-                reset_experiment = st.button(
-                    "Reset experiment",
+            reset_openshift = False
+            reset_memory_backend = False
+            submit = st.button("▶ Run benchmark", type="primary", use_container_width=True)
+            if kind == "demo":
+                reset_openshift = st.button(
+                    "Reset OpenShift",
                     use_container_width=True,
-                    disabled=kind != "demo",
                     help=(
-                        "Restore both OpenShift namespaces to the configured broken fixture "
-                        "state and clear all memories in the scenario's MemoryHub project."
+                        "Restore both OpenShift namespaces to the configured broken fixture state. "
+                        "This preserves memories and preparation artifacts."
                     ),
                 )
-            with action_columns[1]:
-                submit = st.button("▶ Run benchmark", type="primary", use_container_width=True)
+                reset_memory_backend = st.button(
+                    "Reset memory",
+                    use_container_width=True,
+                    help=(
+                        "Clear the selected MemoryHub project or Hindsight bank. "
+                        "This does not change the OpenShift namespaces."
+                    ),
+                )
 
         with sidebar_eval_tab:
             st.caption("Evaluate saved runs independently from benchmark execution.")
@@ -969,16 +1024,22 @@ def render_app() -> None:
     if continue_requested:
         import streamlit.components.v1 as components
 
+        # The comparison panels are rendered on the next Streamlit rerun. Move
+        # the browser viewport to the top at that point so the user sees the
+        # newly created panels instead of remaining at the preparation result.
         components.html(
             """
             <script>
             (() => {
                 const scrollTop = () => {
-                    window.parent.scrollTo({ top: 0, left: 0, behavior: "instant" });
-                    const documentElement = window.parent.document.documentElement;
-                    const scrollingElement = window.parent.document.scrollingElement;
-                    if (documentElement) documentElement.scrollTop = 0;
-                    if (scrollingElement) scrollingElement.scrollTop = 0;
+                    const parentWindow = window.parent;
+                    parentWindow.scrollTo({ top: 0, left: 0, behavior: "instant" });
+                    if (parentWindow.document.documentElement) {
+                        parentWindow.document.documentElement.scrollTop = 0;
+                    }
+                    if (parentWindow.document.scrollingElement) {
+                        parentWindow.document.scrollingElement.scrollTop = 0;
+                    }
                 };
                 scrollTop();
                 window.parent.requestAnimationFrame(scrollTop);
@@ -1006,6 +1067,16 @@ def render_app() -> None:
         demo_config_path=demo_config_path,
         demo_prepare_memory=demo_prepare_memory and not continue_requested,
         demo_prepare_max_turns=int(demo_prepare_max_turns),
+        demo_memory_context_id=(
+            demo_memory_context_id
+            if kind == "demo" and (not demo_prepare_memory or continue_requested)
+            else None
+        ),
+        demo_phase=(
+            "comparison_batch" if continue_requested and demo_prepare_memory
+            else ("preparation" if demo_prepare_memory else demo_phase)
+        ) if kind == "demo" else "single",
+        demo_comparison_repetitions=int(demo_comparison_repetitions),
         goal_id=goal_id,
         provider=provider,
         model=model,
@@ -1047,29 +1118,58 @@ def render_app() -> None:
         clbench_seed_memories_path=clbench_seed_memories_path,
     )
 
-    if reset_experiment and kind == "demo":
+    if (reset_openshift or reset_memory_backend) and kind == "demo":
         try:
-            with st.spinner("Resetting both OpenShift namespaces to the broken state..."):
-                demo_spec = load_demo_spec(demo_config_path)
-                memory_cleanup = clear_memory_backend(
-                    demo_spec, resolve_memory_backend_key(demo_spec)
-                )
-                reset_result = OpenShiftVerifier(demo_spec).reset_fixture()
-            st.session_state["demo_live_events"] = {"memory": [], "baseline": []}
-            st.session_state.pop("last_run", None)
-            st.session_state["demo_panel_phase"] = "idle"
-            live_root.empty()
-            if reset_result.passed:
+            demo_spec = load_demo_spec(demo_config_path)
+            backend = dict(demo_spec.memory_backend)
+            backend["provider"] = simulated_tool_system
+            if demo_memory_context_id:
+                if simulated_tool_system == "hindsight":
+                    backend["bank_id"] = demo_memory_context_id
+                else:
+                    backend["project_id"] = demo_memory_context_id
+            demo_spec = demo_spec.model_copy(update={"memory_backend": backend})
+
+            if reset_openshift:
+                with st.spinner("Resetting both OpenShift namespaces to the broken state..."):
+                    reset_result = OpenShiftVerifier(demo_spec).reset_fixture()
+                st.session_state["demo_live_events"] = {"memory": [], "baseline": []}
+                st.session_state.pop("last_run", None)
+                st.session_state["demo_panel_phase"] = "idle"
+                live_root.empty()
+                if reset_result.passed:
+                    st.success(
+                        "OpenShift reset verified: both namespaces are in the broken fixture state. "
+                        "Memory backend contents were preserved."
+                    )
+                else:
+                    st.error(
+                        "OpenShift reset failed: "
+                        f"{reset_result.error or 'fixture did not reach the expected state'}"
+                    )
+                    if reset_result.evidence:
+                        st.json(reset_result.evidence)
+
+            if reset_memory_backend:
+                with st.spinner(f"Resetting {simulated_tool_system.title()} memory backend..."):
+                    memory_cleanup = clear_memory_backend(
+                        demo_spec, resolve_memory_backend_key(demo_spec)
+                    )
+                st.session_state.pop("demo_memory_context_id", None)
+                st.session_state["_demo_phase_selection_next"] = "preparation"
+                st.session_state.pop("last_run", None)
+                st.session_state["demo_live_events"] = {"memory": [], "baseline": []}
+                st.session_state["demo_panel_phase"] = "idle"
+                live_root.empty()
                 st.success(
-                    "Reset verified: both namespaces are in the broken fixture state. "
-                    f"Cleared {memory_cleanup.get('deleted', 0)} memories from the configured backend."
+                    f"{simulated_tool_system.title()} memory reset completed: "
+                    f"{memory_cleanup.get('status', 'completed')} "
+                    f"({memory_cleanup.get('deleted', 0)} item(s)). "
+                    "OpenShift namespaces were not changed."
                 )
-            else:
-                st.error(f"Experiment reset failed: {reset_result.error or 'fixture did not reach the expected state'}")
-                if reset_result.evidence:
-                    st.json(reset_result.evidence)
         except Exception as exc:
-            st.error(f"Experiment reset failed: {type(exc).__name__}: {exc}")
+            action = "OpenShift reset" if reset_openshift else "Memory backend reset"
+            st.error(f"{action} failed: {type(exc).__name__}: {exc}")
 
     evaluation_payload = st.session_state.get("last_evaluation")
     if evaluation_payload:
@@ -1139,16 +1239,19 @@ def render_app() -> None:
                 "- The agent may use only the tools exposed for its side.\n"
                 "- Tool calls are made serially; parallel tool calls are disabled.\n"
                 "- The agent must continue until the independent verifier passes.\n"
-                "- If verification fails, the verifier evidence is sent back as a follow-up instruction.\n"
+                "- If functional verification fails, the five functional completion results are sent back as a follow-up instruction.\n"
                 "- If a required backend recall has not happened, the agent is required to recall before finalizing.\n"
                 f"- Maximum turns: `{spec.max_turns}`. Tool calls are bounded by the turn and overall timeout limits."
             )
             st.markdown("#### Memory preparation instructions")
-            _wrapped_instructions(MEMORY_PREPARATION_INSTRUCTIONS)
+            _wrapped_instructions(
+                memory_preparation_instructions(int(demo_prepare_max_turns))
+            )
             st.markdown("#### Verification follow-up")
             _wrapped_instructions(
-                "Independent verification has not passed. Continue investigating and "
-                "repairing the live workload. Verification evidence: <verifier evidence>"
+                "Independent functional verification has not passed. Continue investigating and repairing the live "
+                "workload until the frontend and dependency are Ready, the dependency Service has a ready endpoint, "
+                "DNS resolution succeeds, and the frontend dependency health check succeeds."
             )
             st.markdown("#### Tool access by phase")
             _wrapped_instructions(
@@ -1203,6 +1306,8 @@ def render_app() -> None:
                         event_queue.put((side, event))
 
                     result_holder = {}
+                    batch_progress = {"trial": 0, "repetitions": int(demo_comparison_repetitions)}
+                    batch_progress_root = st.empty() if demo_phase == "comparison_batch" else None
 
                     def run_demo_background():
                         try:
@@ -1220,12 +1325,34 @@ def render_app() -> None:
                                 side, event = event_queue.get_nowait()
                             except queue.Empty:
                                 break
+                            if event.get("event") == "batch_progress":
+                                batch_progress.update(event)
+                                # Keep a boundary in each live trace. Without
+                                # this marker, every trial starts again at
+                                # turn 1 and the renderer groups later trials
+                                # over the first trial's turn numbers.
+                                marker = {
+                                    "event": "batch_trial_started",
+                                    "trial": event.get("trial"),
+                                    "repetitions": event.get("repetitions"),
+                                }
+                                for trial_side in ("memory", "baseline"):
+                                    events_by_side[trial_side].append(dict(marker))
+                                    st.session_state["demo_live_events"][trial_side] = list(
+                                        events_by_side[trial_side]
+                                    )
+                                continue
                             events_by_side[side].append(event)
                             st.session_state["demo_live_events"][side] = list(
                                 events_by_side[side]
                             )
                         for side in active_live_sides:
                             render_live_demo_trace(st, live_slots[side], side, events_by_side[side])
+                        if batch_progress_root is not None and batch_progress["trial"]:
+                            batch_progress_root.caption(
+                                f"Comparison batch: trial {batch_progress['trial']} of "
+                                f"{batch_progress['repetitions']}"
+                            )
                         time.sleep(0.15)
                     payload = result_holder.get("payload")
                     if payload is None:
@@ -1233,6 +1360,22 @@ def render_app() -> None:
                 else:
                     payload = RunService().execute_sync(spec)
             st.session_state["last_run"] = payload
+            demo_result = payload.get("result", {}).get("demo", {})
+            memory_context_id = demo_result.get("memory_context_id")
+            preparation = demo_result.get("preparation") or {}
+            memory_context_id = memory_context_id or preparation.get("memory_context_id")
+            # Compatibility fallback for preparation runs from before the
+            # explicit context field existed. Hindsight bank IDs are derived
+            # from the preparation run ID by the demo driver.
+            if (
+                not memory_context_id
+                and preparation
+                and simulated_tool_system == "hindsight"
+                and payload.get("run_id")
+            ):
+                memory_context_id = "llm-memory-bench-" + str(payload["run_id"]).replace("_", "-")
+            if memory_context_id:
+                st.session_state["demo_memory_context_id"] = memory_context_id
             st.success(f"Completed: {payload['run_id']}")
         except Exception as exc:
             st.error(str(exc))
@@ -1252,6 +1395,8 @@ def render_app() -> None:
         elif run_kind == "demo":
             # The OpenShift demo owns its reference-style result view. Do not
             # prepend the generic benchmark artifact/comparison chrome here.
+            if result.get("demo_batch"):
+                render_demo_batch_result(st, result)
             preparation = result.get("demo", {}).get("preparation")
             if preparation is not None:
                 status = preparation.get("status", "unknown")
@@ -1275,11 +1420,12 @@ def render_app() -> None:
                         f"{preparation.get('tokens_out', 0):,} output tokens. "
                         "These tokens are separate from the comparison-side metrics."
                     )
-                if (
-                    not result.get("demo", {}).get("sides")
-                    and preparation.get("status") in {"completed", "timed_out"}
-                ):
-                    if st.button("Continue", type="primary", use_container_width=True):
+                if not result.get("demo", {}).get("sides") and prep_verified:
+                    if st.button("Run comparison batch", type="primary", use_container_width=True):
+                        st.session_state["_demo_phase_selection_next"] = "comparison_batch"
+                        st.session_state["demo_memory_context_id"] = (
+                            result.get("demo", {}).get("memory_context_id")
+                        )
                         st.session_state["continue_demo"] = True
                         st.session_state.pop("last_run", None)
                         st.session_state["demo_live_events"] = {
@@ -1287,14 +1433,18 @@ def render_app() -> None:
                             "baseline": [],
                         }
                         st.session_state["demo_panel_phase"] = "comparison"
-                        live_root.empty()
-                        # Clear the rendered preparation DOM before the
-                        # rerun; resetting session state alone cannot remove
-                        # the already-mounted Streamlit slot contents.
-                        for live_slot in live_slots.values():
-                            live_slot.empty()
+                        # Let the next full render replace the preparation
+                        # tree atomically. Mutating these already-rendered
+                        # elements before rerun can produce Streamlit's
+                        # "setIn cannot be called on an ElementNode" error.
                         st.rerun()
-            render_demo_result(st, result)
+                elif not result.get("demo", {}).get("sides"):
+                        st.warning(
+                            "This preparation is not ready yet. The independent verifier must pass and "
+                            "the selected backend must contain at least one memory before comparison starts."
+                        )
+            if not result.get("demo_batch"):
+                render_demo_result(st, result)
         elif run_kind == "value":
             st.divider()
             st.subheader("Latest result · comparison view")
@@ -1325,6 +1475,242 @@ def _render_artifact_links(st, payload: dict) -> None:
     st.caption(f"Artifacts saved under `{output_path.parent}`")
     if not payload.get("raw_output_path") or not payload.get("log_path"):
         st.info("This result predates raw-artifact links. Run it again to create them.")
+
+
+def _plot_demo_stdev(axis, frame, passed: dict, stdev_metric: str) -> None:
+    """Plot individual runs with mean, median, and mean +/- one stdev."""
+    raw_metric = {
+        "Turns": "turns",
+        "Elapsed seconds": "elapsed_seconds",
+        "Input tokens": "tokens_in",
+        "Output tokens": "tokens_out",
+    }[stdev_metric]
+    colors = {"With Memory": "#15803d", "Baseline": "#b91c1c"}
+    column = stdev_metric
+    for position, side in enumerate(("With Memory", "Baseline")):
+        values = [
+            float(value)
+            for value in frame.loc[frame["Side"] == side, column].tolist()
+            if value is not None
+        ]
+        if not values:
+            continue
+        values.sort()
+        count = len(values)
+        spread = 0.08 if count == 1 else 0.16 / (count - 1)
+        x_values = [position - 0.08 + index * spread for index in range(count)]
+        color = colors[side]
+        axis.scatter(x_values, values, color=color, alpha=0.75, s=45, label=f"{side} runs")
+        stats = (passed.get("memory" if side == "With Memory" else "baseline") or {}).get(raw_metric, {})
+        mean = float(stats.get("mean", sum(values) / count))
+        median = float(stats.get("median", values[count // 2]))
+        stdev = float(stats.get("stdev", 0))
+        axis.errorbar(
+            position,
+            mean,
+            yerr=stdev,
+            fmt="o",
+            color=color,
+            markerfacecolor="white",
+            markeredgewidth=2,
+            capsize=6,
+            linewidth=2,
+            label=f"{side} mean +/- stdev",
+        )
+        axis.scatter(position, median, color=color, marker="D", s=45, label=f"{side} median")
+    axis.set(
+        title=f"{stdev_metric}: individual runs, mean +/- 1 SD, and median",
+        ylabel=f"{stdev_metric} (absolute units)",
+        xticks=[0, 1],
+        xticklabels=["With Memory", "Baseline"],
+    )
+    axis.grid(axis="y", alpha=0.25)
+    handles, labels = axis.get_legend_handles_labels()
+    unique = dict(zip(labels, handles))
+    axis.legend(unique.values(), unique.keys(), fontsize="small")
+
+
+def _plot_demo_metric_distribution(axis, frame, metric: str) -> None:
+    """Plot paired individual runs without implying a continuous trend."""
+    colors = {"With Memory": "#15803d", "Baseline": "#b91c1c"}
+    side_x = {"With Memory": 0, "Baseline": 1}
+    grouped = frame.pivot(index="Trial", columns="Side", values=metric)
+    for _, row in grouped.iterrows():
+        memory_value = row.get("With Memory")
+        baseline_value = row.get("Baseline")
+        if memory_value is not None and baseline_value is not None:
+            axis.plot(
+                [0, 1],
+                [float(memory_value), float(baseline_value)],
+                color="#94a3b8",
+                alpha=0.45,
+                linewidth=1.25,
+                zorder=1,
+            )
+    for side, x_position in side_x.items():
+        values = grouped.get(side)
+        if values is None:
+            continue
+        values = values.dropna().astype(float)
+        if values.empty:
+            continue
+        axis.scatter(
+            [x_position] * len(values),
+            values,
+            color=colors[side],
+            alpha=0.8,
+            s=48,
+            label=f"{side} runs",
+            zorder=2,
+        )
+        axis.scatter(
+            [x_position],
+            [values.mean()],
+            color=colors[side],
+            edgecolor="white",
+            linewidth=1.5,
+            marker="D",
+            s=70,
+            label=f"{side} mean",
+            zorder=3,
+        )
+    axis.set(
+        title=f"{metric}: paired comparison runs",
+        ylabel=metric,
+        xticks=[0, 1],
+        xticklabels=["With Memory", "Baseline"],
+    )
+    axis.grid(axis="y", alpha=0.25)
+    handles, labels = axis.get_legend_handles_labels()
+    unique = dict(zip(labels, handles))
+    axis.legend(unique.values(), unique.keys(), fontsize="small")
+
+
+def _plot_demo_aggregate_bars(axis, aggregate_frame, metric: str) -> None:
+    """Plot aggregate With Memory and Baseline means for one metric."""
+    selected = aggregate_frame[aggregate_frame["Metric"] == metric]
+    if selected.empty:
+        return
+    row = selected.iloc[0]
+    labels = ["With Memory", "Baseline"]
+    values = [float(row["With Memory mean"]), float(row["Baseline mean"])]
+    bars = axis.bar(labels, values, color=["#15803d", "#b91c1c"], width=0.58)
+    axis.set(title=f"Average {metric}", ylabel=metric)
+    axis.grid(axis="y", alpha=0.25)
+    for bar, value in zip(bars, values):
+        axis.text(
+            bar.get_x() + bar.get_width() / 2,
+            bar.get_height(),
+            f"{value:,.2f}" if metric == "Elapsed seconds" else f"{value:,.0f}",
+            ha="center",
+            va="bottom",
+            fontsize="small",
+        )
+
+
+def _build_demo_batch_zip(
+    result: dict,
+    frame,
+    aggregate_frame,
+    savings_frame,
+    chart_metric: str,
+    stdev_metric: str,
+) -> bytes:
+    """Build one browser-downloadable archive of the complete batch output."""
+    import io
+    import zipfile
+
+    import matplotlib.pyplot as plt
+
+    batch = result.get("demo_batch", {})
+    batch_id = str(result.get("run_id") or batch.get("run_id") or "comparison-batch")
+    metrics = {
+        "Turns": "Turns",
+        "Elapsed seconds": "Elapsed seconds",
+        "Input tokens": "Input tokens",
+        "Output tokens": "Output tokens",
+    }
+
+    def png_bytes(plotter) -> bytes:
+        buffer = io.BytesIO()
+        figure, axis = plt.subplots(figsize=(9, 5))
+        plotter(axis)
+        figure.tight_layout()
+        figure.savefig(buffer, format="png", dpi=160)
+        plt.close(figure)
+        return buffer.getvalue()
+
+    graph_files: dict[str, bytes] = {}
+    for label in metrics:
+        graph_files[f"graphs/metric-distribution-{label.lower().replace(' ', '-')}.png"] = png_bytes(
+            lambda axis, label=label: _plot_demo_metric_distribution(axis, frame, label)
+        )
+        graph_files[f"graphs/aggregate-{label.lower().replace(' ', '-')}.png"] = png_bytes(
+            lambda axis, label=label: _plot_demo_aggregate_bars(axis, aggregate_frame, label)
+        )
+
+    # Export the complete set of standard-deviation plots, not only the metric
+    # selected in the UI. The archive is intended to be a complete record of
+    # the batch and should remain complete when the selector is changed later.
+    for label in metrics:
+        graph_files[
+            f"graphs/standard-deviation-{label.lower().replace(' ', '-')}.png"
+        ] = png_bytes(
+            lambda axis, label=label: _plot_demo_stdev(
+                axis, frame, batch.get("aggregates", {}), label
+            )
+        )
+
+    def trace_markdown(side: str, events: list[dict]) -> str:
+        lines = [f"# {side} trace", ""]
+        for event in events:
+            kind = event.get("event", "event")
+            if kind == "turn_started":
+                lines.append(f"## Turn {event.get('turn', '')}")
+            elif kind == "model_response":
+                if event.get("content"):
+                    lines.extend(["### Agent response", str(event["content"]), ""])
+                if event.get("tools"):
+                    lines.append("Requested tools: " + ", ".join(map(str, event["tools"])))
+            elif kind == "tool_completed":
+                lines.extend([
+                    f"### Tool: {event.get('name', 'unknown')}",
+                    f"Status: {'error' if event.get('is_error') else 'success'}",
+                    "```text",
+                    str(event.get("result", "")),
+                    "```",
+                    "",
+                ])
+            elif kind == "verification":
+                lines.extend(["### Independent verification", "```json", json.dumps(event.get("check", {}), indent=2, default=str), "```", ""])
+            elif kind == "run_error":
+                lines.extend(["### Run error", str(event.get("error", "")), ""])
+        return "\n".join(lines) + "\n"
+
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as bundle:
+        prefix = f"{batch_id}/"
+        bundle.writestr(prefix + "README.txt", "Complete comparison batch export. JSON files contain the full agent outputs, tool calls, events, and verification evidence.\n")
+        bundle.writestr(prefix + "results/batch.json", json.dumps(result, indent=2, default=str))
+        bundle.writestr(prefix + "results/aggregates.json", json.dumps(batch.get("aggregates", {}), indent=2, default=str))
+        bundle.writestr(prefix + "tables/all-run-summaries.csv", frame.to_csv(index=False))
+        bundle.writestr(prefix + "tables/aggregate-metrics.csv", aggregate_frame.to_csv(index=False))
+        bundle.writestr(prefix + "tables/average-savings.csv", savings_frame.to_csv(index=False))
+        for index, trial in enumerate(batch.get("trials", []), start=1):
+            trial_frame = frame[frame["Trial"] == index].drop(columns=["Trial"])
+            bundle.writestr(prefix + f"tables/run-{index}.csv", trial_frame.to_csv(index=False))
+            bundle.writestr(prefix + f"results/trials/run-{index}.json", json.dumps(trial, indent=2, default=str))
+            for side, side_result in (trial.get("sides", {}) or {}).items():
+                side_label = "with-memory" if side == "memory" else "baseline"
+                events = side_result.get("events", []) or []
+                bundle.writestr(prefix + f"results/agent-output/run-{index}-{side_label}.txt", str(side_result.get("content", "")))
+                bundle.writestr(prefix + f"results/traces/run-{index}-{side_label}.json", json.dumps(events, indent=2, default=str))
+                bundle.writestr(prefix + f"results/traces/run-{index}-{side_label}.md", trace_markdown(side, events))
+                bundle.writestr(prefix + f"results/tool-calls/run-{index}-{side_label}.json", json.dumps(side_result.get("tool_calls", []), indent=2, default=str))
+                bundle.writestr(prefix + f"results/verification/run-{index}-{side_label}.json", json.dumps(side_result.get("verification", {}), indent=2, default=str))
+        for name, data in graph_files.items():
+            bundle.writestr(prefix + name, data)
+    return archive.getvalue()
 
 
 def render_live_demo_trace(st, target, side: str, trace: list[dict]) -> None:
@@ -1385,29 +1771,52 @@ def render_live_demo_trace(st, target, side: str, trace: list[dict]) -> None:
             unsafe_allow_html=True,
         )
         st.caption(f"{len(trace)} events · live trace")
-        prompt_event = next(
-            (event for event in trace if event.get("event") == "prompt"),
-            None,
-        )
-        if prompt_event:
-            with st.container(border=True):
-                st.markdown('<div class="agent-trace-label">Task prompt</div>', unsafe_allow_html=True)
-                st.markdown(prompt_event.get("content", ""))
-        turns: dict[int, list[dict]] = {}
-        current_turn = 0
+        # A batch reuses turn numbers for every trial. Split the trace at the
+        # explicit trial markers so later runs remain visible instead of being
+        # merged into the first run's turn buckets.
+        trial_groups: list[tuple[int | None, list[dict]]] = []
+        current_trial: int | None = None
+        current_events: list[dict] = []
         for event in trace:
-            if event.get("event") == "prompt":
+            if event.get("event") == "batch_trial_started":
+                if current_events:
+                    trial_groups.append((current_trial, current_events))
+                current_trial = int(event.get("trial")) if event.get("trial") else None
+                current_events = []
                 continue
-            if event.get("event") == "turn_started":
-                current_turn = int(event.get("turn", current_turn + 1))
-            turns.setdefault(current_turn, []).append(event)
-        for turn, events in turns.items():
-            with st.container(border=True):
+            current_events.append(event)
+        if current_events:
+            trial_groups.append((current_trial, current_events))
+
+        for trial_number, trial_trace in trial_groups:
+            if trial_number is not None:
                 st.markdown(
-                    f'<div class="agent-trace-turn-heading">Turn {turn}</div>',
+                    f'<div class="agent-trace-turn-heading">Comparison run {trial_number}</div>',
                     unsafe_allow_html=True,
                 )
-                _render_demo_trace_events(st, events, show_turn=False)
+            prompt_event = next(
+                (event for event in trial_trace if event.get("event") == "prompt"),
+                None,
+            )
+            if prompt_event:
+                with st.container(border=True):
+                    st.markdown('<div class="agent-trace-label">Task prompt</div>', unsafe_allow_html=True)
+                    st.markdown(prompt_event.get("content", ""))
+            turns: dict[int, list[dict]] = {}
+            current_turn = 0
+            for event in trial_trace:
+                if event.get("event") == "prompt":
+                    continue
+                if event.get("event") == "turn_started":
+                    current_turn = int(event.get("turn", current_turn + 1))
+                turns.setdefault(current_turn, []).append(event)
+            for turn, events in turns.items():
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div class="agent-trace-turn-heading">Turn {turn}</div>',
+                        unsafe_allow_html=True,
+                    )
+                    _render_demo_trace_events(st, events, show_turn=False)
 
 
 def _render_demo_trace_events(st, events: list[dict], *, show_turn: bool = True) -> None:
@@ -1464,9 +1873,12 @@ def _render_demo_trace_events(st, events: list[dict], *, show_turn: bool = True)
                 verification_class = "" if passed else " failed"
                 st.markdown(
                     f'<div class="agent-trace-verification{verification_class}">'
-                    f'<strong>{status}</strong> · '
-                    f'frontend ready={check.get("frontend_ready")} · '
+                    f'<strong>{status}</strong><br>'
+                    f'Health: frontend ready={check.get("frontend_ready")} · '
                     f'dependency ready={check.get("dependency_ready")} · '
+                    f'endpoint present={check.get("service_has_dependency_endpoint")} · '
+                    f'Functional: DNS resolved={check.get("dns_resolved")} · '
+                    f'dependency check={check.get("dependency_check_succeeded")} · '
                     f'passed={passed}</div>',
                     unsafe_allow_html=True,
                 )
@@ -1646,10 +2058,6 @@ def render_demo_result(st, result: dict) -> None:
                 f"- **Dependency:** {'Ready' if evidence.get('dependency_ready') else 'Not Ready'}; "
                 f"{evidence.get('service_endpoint_count', 0)} Service endpoint(s), "
                 f"endpoint present: {evidence.get('service_has_dependency_endpoint', False)}.\n"
-                f"- **NetworkPolicy:** ingress narrow={evidence.get('policy_is_narrow', False)}; "
-                f"egress narrow={evidence.get('egress_policy_is_narrow', False)}; "
-                f"DNS allowed={evidence.get('egress_policy_allows_dns', False)}; "
-                f"dependency TCP 8080 allowed={evidence.get('egress_policy_allows_dependency_port', False)}.\n"
                 f"- **Functional check:** DNS resolved={evidence.get('dns_resolved', False)}; "
                 f"dependency check succeeded={evidence.get('dependency_check_succeeded', False)}."
             )
@@ -1671,6 +2079,177 @@ def render_demo_result(st, result: dict) -> None:
                         with st.container(border=True):
                             st.markdown(f"**Turn {turn}**")
                             _render_demo_trace_events(st, turn_events, show_turn=False)
+
+
+def render_demo_batch_result(st, result: dict) -> None:
+    """Render repeated comparisons against one populated backend context."""
+    batch = result.get("demo_batch", {})
+    trials = batch.get("trials", [])
+    if not trials:
+        st.info("No comparison trials were produced.")
+        return
+    st.divider()
+    st.subheader("Comparison batch")
+    st.caption(
+        f"{batch.get('repetitions', len(trials))} paired trials · "
+        f"Backend context: {batch.get('memory_context_id', 'unconfigured')} · "
+        f"Backend: {batch.get('memory_system', 'unknown')}"
+    )
+
+    passed = batch.get("aggregates", {})
+    memory_pass = ((passed.get("memory") or {}).get("passed") or {}).get("mean", 0) * 100
+    baseline_pass = ((passed.get("baseline") or {}).get("passed") or {}).get("mean", 0) * 100
+    summary = st.columns(3)
+    summary[0].metric("With Memory pass rate", f"{memory_pass:.0f}%")
+    summary[1].metric("Baseline pass rate", f"{baseline_pass:.0f}%")
+    summary[2].metric("Trials", len(trials))
+
+    rows: list[dict[str, object]] = []
+    for index, trial in enumerate(trials, start=1):
+        memory = trial.get("sides", {}).get("memory", {})
+        baseline = trial.get("sides", {}).get("baseline", {})
+        for side, values in (("With Memory", memory), ("Baseline", baseline)):
+            rows.append({
+                "Trial": index,
+                "Side": side,
+                "Status": values.get("status", "unknown"),
+                "Verification": (values.get("verification") or {}).get("status", "unknown"),
+                "Turns": values.get("turns", 0),
+                "Elapsed seconds": values.get("elapsed_seconds", 0.0),
+                "Input tokens": values.get("tokens_in", 0),
+                "Output tokens": values.get("tokens_out", 0),
+                "MCP calls": values.get("mcp_calls", len(values.get("tool_calls", []))),
+            })
+    import pandas as pd
+    import statistics
+
+    frame = pd.DataFrame(rows)
+    frame["Elapsed seconds"] = frame["Elapsed seconds"].round(2)
+    batch_id = str(result.get("run_id") or batch.get("run_id") or "comparison-batch")
+
+    st.markdown("#### Aggregate metrics")
+    metric_labels = {
+        "turns": "Turns",
+        "elapsed_seconds": "Elapsed seconds",
+        "tokens_in": "Input tokens",
+        "tokens_out": "Output tokens",
+    }
+    aggregate_rows: list[dict[str, object]] = []
+    for metric in ("turns", "elapsed_seconds", "tokens_in", "tokens_out"):
+        memory_stats = (passed.get("memory") or {}).get(metric) or {}
+        baseline_stats = (passed.get("baseline") or {}).get(metric) or {}
+        memory_mean = float(memory_stats.get("mean", 0))
+        baseline_mean = float(baseline_stats.get("mean", 0))
+        average_difference = baseline_mean - memory_mean
+        aggregate_rows.append({
+            "Metric": metric_labels[metric],
+            "With Memory mean": round(memory_mean, 2),
+            "Baseline mean": round(baseline_mean, 2),
+            "Average difference": round(average_difference, 2),
+            "Average saving": (
+                f"{average_difference / baseline_mean * 100:.2f}%"
+                if baseline_mean
+                else "—"
+            ),
+            "With Memory median": round(memory_stats.get("median", 0), 2),
+            "Baseline median": round(baseline_stats.get("median", 0), 2),
+            "With Memory stdev": round(memory_stats.get("stdev", 0), 2),
+            "Baseline stdev": round(baseline_stats.get("stdev", 0), 2),
+        })
+    aggregate_frame = pd.DataFrame(aggregate_rows)
+    st.dataframe(aggregate_frame, hide_index=True, use_container_width=True)
+
+    import matplotlib.pyplot as plt
+
+    aggregate_metric = st.selectbox(
+        "Aggregate summary metric",
+        list(metric_labels.values()),
+        key="demo_batch_aggregate_metric",
+    )
+    aggregate_figure, aggregate_axis = plt.subplots(figsize=(9, 5))
+    _plot_demo_aggregate_bars(aggregate_axis, aggregate_frame, aggregate_metric)
+    st.pyplot(aggregate_figure, clear_figure=True)
+    plt.close(aggregate_figure)
+
+    st.markdown("#### Average savings")
+    st.caption("Positive values mean the With Memory side used less of that metric on average.")
+    savings_rows: list[dict[str, object]] = []
+    metrics = ("turns", "elapsed_seconds", "tokens_in", "tokens_out")
+    for metric in metrics:
+        memory_stats = (passed.get("memory") or {}).get(metric) or {}
+        baseline_stats = (passed.get("baseline") or {}).get(metric) or {}
+        memory_mean = float(memory_stats.get("mean", 0))
+        baseline_mean = float(baseline_stats.get("mean", 0))
+        difference = baseline_mean - memory_mean
+        savings_rows.append({
+            "Metric": metric_labels[metric],
+            "Average difference": round(difference, 2),
+            "Average saving %": round(difference / baseline_mean * 100, 2) if baseline_mean else None,
+            "Paired difference stdev": round(
+                statistics.pstdev(
+                    (passed.get("paired_difference_baseline_minus_memory") or {}).get(metric, [])
+                ),
+                2,
+            )
+            if (passed.get("paired_difference_baseline_minus_memory") or {}).get(metric)
+            else 0.0,
+        })
+    savings_frame = pd.DataFrame(savings_rows)
+    st.dataframe(savings_frame, hide_index=True, use_container_width=True)
+
+    chart_metric = st.selectbox(
+        "Metric distribution",
+        ["Turns", "Elapsed seconds", "Input tokens", "Output tokens"],
+        key="demo_batch_chart_metric",
+    )
+    distribution_figure, distribution_axis = plt.subplots(figsize=(9, 5))
+    _plot_demo_metric_distribution(distribution_axis, frame, chart_metric)
+    st.pyplot(distribution_figure, clear_figure=True)
+    plt.close(distribution_figure)
+
+    st.markdown("#### Standard deviation by metric")
+    st.caption("Standard deviation is shown in the selected metric's original units; lower means more consistent.")
+    stdev_metric = st.selectbox(
+        "Standard deviation metric",
+        ["Turns", "Elapsed seconds", "Input tokens", "Output tokens"],
+        key="demo_batch_stdev_metric",
+    )
+    figure, axis = plt.subplots(figsize=(9, 5))
+    _plot_demo_stdev(axis, frame, passed, stdev_metric)
+    st.pyplot(figure, clear_figure=True)
+    plt.close(figure)
+    selected_stdev = aggregate_frame[aggregate_frame["Metric"] == stdev_metric][
+        ["Metric", "With Memory stdev", "Baseline stdev"]
+    ]
+    st.dataframe(selected_stdev, hide_index=True, use_container_width=True)
+
+    st.markdown("#### Individual comparison runs")
+    st.caption("Each table is one paired run against the same populated memory backend.")
+    for index in range(1, len(trials) + 1):
+        trial_frame = frame[frame["Trial"] == index].drop(columns=["Trial"])
+        st.markdown(f"**Run {index}**")
+        st.dataframe(trial_frame, hide_index=True, use_container_width=True)
+
+    st.download_button(
+        "Download complete comparison batch (ZIP)",
+        data=_build_demo_batch_zip(
+            result,
+            frame,
+            aggregate_frame,
+            savings_frame,
+            chart_metric,
+            stdev_metric,
+        ),
+        file_name=f"{batch_id}.zip",
+        mime="application/zip",
+        key="demo_batch_zip_download",
+        help="Includes the batch JSON, every table as CSV, and every graph as PNG in one directory.",
+    )
+
+    with st.expander("Individual trial results", expanded=False):
+        for index, trial in enumerate(trials, start=1):
+            st.markdown(f"**Trial {index}**")
+            render_demo_result(st, {"demo": trial})
 
 
 def render_tau2_result(st, result: dict) -> None:
